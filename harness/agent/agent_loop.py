@@ -1,54 +1,99 @@
-"""Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
-from __future__ import annotations
-
+"""Use observed controls for routine steps and model planning for ambiguous ones."""
+import re
 from typing import Any, Callable, Mapping
 
+from harness.agent.cashier_planner import plan_cashier
+from harness.agent.chamber_planner import plan_chamber
+from harness.agent.model_evidence import call_json
+from harness.agent.shelf_planner import plan_shelf
 from harness.runtime.types import Snapshot, StepContext
 
 
+def _action(refs: list, pattern: str, act: str = "click_ref", field: str = "", value: str = "") -> dict | None:
+    role = {"click_ref": "button", "select_ref": "combobox", "fill_ref": "textbox", "check_ref": "checkbox"}[act]
+    targets = [ref for ref in refs if ref.get("role") == role and not ref.get("disabled") and re.search(pattern, ref.get("name", ""), re.I)]
+    if len(targets) != 1:
+        return None
+    ref = targets[0]
+    return {
+        "type": act, "ref": ref["ref"], "name": ref["name"], "region": ref.get("region", ""),
+        "field": field, "value": value, "reason": "Thao tác theo nhãn và bằng chứng của phiên hiện tại.",
+    }
+
+
+def _checkin_action(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext) -> dict | None:
+    if route.get("context_id") != "tien_sanh":
+        return None
+    refs = snapshot.get("refs") or []
+    passwords = [ref for ref in refs if ref.get("role") == "textbox" and ref.get("input_type") == "password"
+                 and not ref.get("disabled")]
+    if len(passwords) != 1 or not passwords[0].get("region"):
+        return None
+    password = passwords[0]
+    login = [ref for ref in refs if ref.get("region") == password["region"] and ref.get("input_type") != "password"]
+    submit = _action(login, r"^(?:đăng nhập|xác thực|xác minh|kiểm tra thẻ)\b")
+    trusted = ctx.get("trusted") or {}
+    member = _action(login, r"^(?:mã|số)\s+(?:thẻ|thành viên|bạn đọc)\b",
+                     "fill_ref", "member_id", str(trusted.get("member_id") or ""))
+    booking = _action(login, r"^(?:mã|số)\s+(?:phiếu|lịch hẹn|đặt chỗ)\b",
+                      "fill_ref", "booking", str(trusted.get("booking_code") or ""))
+    if not submit or not member or not booking or not member["value"] or not booking["value"]:
+        return None
+
+    progress = (ctx.get("memory") or {}).get("progress_log") or {}
+    last = (progress.get("tried_actions_log") or [{}])[-1]
+    if last.get("name") == submit["name"] and last.get("region") == submit["region"] and last.get("ok"):
+        return {"type": "done", "reason": "Đã gửi biểu mẫu xác thực. Trang chưa mở cửa."}
+
+    form = ctx.get("form_values") or {}
+    for field in (member, booking):
+        if field["value"] != form.get(field["field"]):
+            return field
+    if (last.get("name"), last.get("region"), last.get("action_type"), last.get("ok")) == (
+        password["name"], password["region"], "fill_ref", True,
+    ):
+        return submit
+    return _action([password], r".+", "fill_ref", "password", "{{VAULT_PASSWORD}}")
+
+
 def run_agent_step(
-    snapshot: Snapshot,
-    route: Mapping[str, Any],
-    ctx: StepContext,
+    snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Thực thi vòng suy luận 1 bước bằng công cụ đo lường `llm_tools` (chỉ chạy ở chế độ `--live`).
+    local = (
+        _checkin_action(snapshot, route, ctx)
+        or plan_cashier(snapshot, route, ctx, _action)
+        or plan_shelf(snapshot, route, ctx, llm_tools, _action)
+        or plan_chamber(snapshot, route, ctx, llm_tools, _action)
+    )
+    if local is not None:
+        return local
+    memory = ctx.get("memory")
+    visits = 1
+    if memory is not None:
+        history = memory.setdefault("_fallback_visits", {})
+        title = str(snapshot.get("text") or "").partition("\n")[0]
+        controls = tuple(sorted((ref.get("role") or "", ref.get("name") or "", ref.get("region") or "",
+                                 str(ref.get("aria_invalid")), str(ref.get("checked")))
+                                for ref in (snapshot.get("refs") or [])))
+        form = tuple(sorted((ctx.get("form_values") or {}).items()))
+        signature = repr((title, controls, form, ctx.get("last_submit_decision")))
+        history[signature] = history.get(signature, 0) + 1
+        visits = history[signature]
+    if visits > 4:
+        return {"type": "done", "reason": "Trang quay lại cùng trạng thái mà không có bằng chứng hay trường mới."}
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k AgentLoop   # $0, kiểm gọi llm_tools giả lập & trần 3 calls/bước
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thật 1 lượt model chat ngay từ phút đầu (`compose_system_prompt` -> `call_chat` với
-      `ctx["compressed_prompt"]` -> trả `resp.get("parsed")`) để toàn bộ lời gọi LLM nằm minh bạch
-      trong tay đội (không giấu sau hậu trường). Mọi hành động trả về VẪN bắt buộc đi qua
-      `security_gate` và `execute_action`.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Mọi lời gọi AI đi qua `llm_tools["call_chat"]` hoặc `llm_tools["call_decision"]` (được ghi sổ
-        `ledger.jsonl`, bị chặn cứng tối đa `3` lần gọi/bước và trần `$0,35`/lượt chạy).
-      - Trả về `dict` hành động có `"type"` hợp lệ (`click_ref`, `fill_ref`, `select_ref`, `check_ref`,
-        `navigate`, `visual_triage_shelf`, `set_lock_wheels`, `request_handoff`, `wait`, `done`)
-        hoặc `None` (nếu muốn fallback về luồng 1-call dự phòng của runtime).
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Giữ nguyên 1-call gọn nhẹ tiết kiệm chi phí, thêm nhánh retry sửa JSON khi model trả lỗi cú pháp,
-      kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
-      Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
-    """
-    _ = snapshot
-    # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
-    # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
-    sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
-    send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
-    resp = llm_tools["call_chat"](
-        system_prompt=sys_p,
+    if visits > 1:
+        user_text += "\nTrạng thái này đã lặp. Đối chiếu các bước gần nhất và chọn bước khác có chứng cứ mới."
+    parsed = call_json(
+        llm_tools,
+        system_prompt=llm_tools["compose_system_prompt"](route.get("context_id")),
         user_text=user_text,
-        model=str(route.get("model") or ""),
-        reasoning_effort=str(route.get("reasoning_effort") or "default"),
+        model="gemini-3.8-flash" if visits > 2 else str(route.get("model") or ""),
+        reasoning_effort="low" if visits > 2 else str(route.get("reasoning_effort") or "default"),
         max_output_tokens=route.get("max_output_tokens"),
         temperature=route.get("temperature"),
-        send_image=send_img,
+        send_image=bool(route.get("send_image") and not route.get("use_visual_decision")),
     )
-    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    return dict(parsed) if parsed else {"type": "wait", "reason": "Chưa nhận được hành động hợp lệ. Quan sát lại."}
